@@ -48,6 +48,12 @@ SERVICE_CONTENT_TYPES = sorted(set(content_type_service + [
     "user_shared",
     "users_shared",
     "chat_shared",
+    "video_chat_scheduled",
+    "video_chat_started",
+    "video_chat_ended",
+    "video_chat_participants_invited",
+    "boost_added",
+    "chat_background_set",
 ]))
 
 MESSAGE_CONTENT_TYPES = [
@@ -166,6 +172,7 @@ class ModerationModule(BotModule):
         self._member_cache = {}
         self._username_cache = {}
         self._admin_cache = {}
+        self._bot_delete_cache = {}
         self._cache_lock = threading.Lock()
         self._bot_user_id = None
         self._audit_queue = queue.Queue(maxsize=500)
@@ -175,6 +182,8 @@ class ModerationModule(BotModule):
             self._cache_lock = threading.Lock()
         if not hasattr(self, "_admin_cache"):
             self._admin_cache = {}
+        if not hasattr(self, "_bot_delete_cache"):
+            self._bot_delete_cache = {}
         if not hasattr(self, "_member_cache"):
             self._member_cache = {}
         if not hasattr(self, "_username_cache"):
@@ -210,7 +219,9 @@ class ModerationModule(BotModule):
                      content_types=[None, "rich_message", *MESSAGE_CONTENT_TYPES])(
                 self.active(self.handle_rich_message)
             )
-        self.bot.message_handler(content_types=SERVICE_CONTENT_TYPES)(self.active(self.handle_service_message))
+        self.bot.message_handler(content_types=SERVICE_CONTENT_TYPES)(
+            self.active(self.handle_service_message, check_group=False)
+        )
         self.bot.my_chat_member_handler()(self.active(self.handle_my_chat_member, check_group=False))
         self.bot.message_handler(commands=["policy", "rules", "quydinh", "noiquy"])(self.active(self.handle_policy))
         self.bot.message_handler(commands=["warn", "canhbao"])(self.active(self.admin_only(self.handle_warn_command)))
@@ -313,22 +324,36 @@ class ModerationModule(BotModule):
         return wrapped
 
     def handle_service_message(self, message):
-        chat_id = message.chat.id
+        chat = getattr(message, "chat", None)
+        chat_id = getattr(chat, "id", None)
+        if chat_id is None:
+            return self.continue_handling()
+
+        chat_type = str(getattr(chat, "type", "") or "").strip().lower()
         LOGGER.info(
             "Service message received: chat_id=%s message_id=%s content_type=%s",
             chat_id,
             message.message_id,
             message.content_type,
         )
-        delete_service_message = self.setting_bool(chat_id, "delete_system_messages", True) or self.is_bot_membership_service_message(message)
-        if delete_service_message:
-            deleted = self.safe_delete(message, f"service:{message.content_type}")
-            if not deleted:
-                retry_seconds = self.setting_int(chat_id, "violation_delete_retry_seconds", 2)
-                if retry_seconds > 0:
-                    self.delete_later(chat_id, message.message_id, retry_seconds, f"service:{message.content_type}:retry")
+        if chat_type in {"group", "supergroup"}:
+            delete_service_message = (
+                self.setting_bool(chat_id, "delete_system_messages", True)
+                or self.is_bot_membership_service_message(message)
+            )
+            if delete_service_message and self.bot_can_delete_messages(chat_id):
+                deleted = self.safe_delete(message, f"service:{message.content_type}")
+                if not deleted:
+                    retry_seconds = self.setting_int(chat_id, "violation_delete_retry_seconds", 2)
+                    if retry_seconds > 0:
+                        self.delete_later(
+                            chat_id,
+                            message.message_id,
+                            retry_seconds,
+                            f"service:{message.content_type}:retry",
+                        )
 
-        if message.content_type == "new_chat_members":
+        if message.content_type == "new_chat_members" and self.group_allowed(chat_id):
             self.handle_new_members(message)
         return self.continue_handling()
 
@@ -359,6 +384,10 @@ class ModerationModule(BotModule):
         chat_type = getattr(chat, "type", "")
         if chat_type not in {"group", "supergroup", "channel"}:
             return
+
+        self._ensure_caches()
+        with self._cache_lock:
+            self._bot_delete_cache.pop(str(chat.id), None)
 
         status = (getattr(new_member, "status", "") or "").strip().lower()
         old_status = (getattr(old_member, "status", "") or "").strip().lower()
@@ -2324,7 +2353,7 @@ class ModerationModule(BotModule):
     def setting_int(self, chat_id, key, default=0):
         return as_int(self.setting(chat_id, key, default), default)
 
-    def bot_allowed(self, chat_id, user):
+    def _get_bot_user_id(self):
         bot_id = getattr(self, "_bot_user_id", None)
         if bot_id is None:
             try:
@@ -2332,6 +2361,48 @@ class ModerationModule(BotModule):
                 self._bot_user_id = bot_id
             except Exception:
                 bot_id = None
+        return bot_id
+
+    @staticmethod
+    def _member_can_delete_messages(member):
+        if member is None:
+            return False
+        status = str(getattr(member, "status", "") or "").strip().lower()
+        if status == "creator":
+            return True
+        if status == "administrator":
+            can_delete = getattr(member, "can_delete_messages", None)
+            return True if can_delete is None else bool(can_delete)
+        return False
+
+    def bot_can_delete_messages(self, chat_id):
+        bot_id = self._get_bot_user_id()
+        if bot_id is None:
+            return False
+
+        self._ensure_caches()
+        cache_key = str(chat_id)
+        now = time()
+        with self._cache_lock:
+            cached = self._bot_delete_cache.get(cache_key)
+            if cached and now < cached[0]:
+                return cached[1]
+
+        try:
+            member = self.bot.get_chat_member(chat_id, bot_id)
+            can_delete = self._member_can_delete_messages(member)
+            with self._cache_lock:
+                self._bot_delete_cache[cache_key] = (
+                    time() + self.ADMIN_CACHE_TTL_SECONDS,
+                    can_delete,
+                )
+            return can_delete
+        except Exception as exc:
+            LOGGER.debug("Cannot inspect bot delete permissions in %s: %s", chat_id, exc)
+            return False
+
+    def bot_allowed(self, chat_id, user):
+        bot_id = self._get_bot_user_id()
         if bot_id is not None and getattr(user, "id", None) == bot_id:
             return True
         rows = self.store.enabled_rows("bot_allowlist")
