@@ -118,6 +118,23 @@ class ServiceMessageAutoDeleteTests(unittest.TestCase):
         msg = self._service_message("new_chat_members")
         module.handle_service_message(msg)
         module.safe_delete.assert_called_once()
+
+    def test_promotion_without_my_chat_member_works_immediately(self):
+        module = self._make_module(
+            group_allowed=False,
+            bot_member=SimpleNamespace(status="member"),
+        )
+        msg = self._service_message("new_chat_members", chat_id=-100888)
+        module.handle_service_message(msg)
+        module.safe_delete.assert_not_called()
+
+        # Promoted without my_chat_member arriving
+        module.bot.get_chat_member = Mock(
+            return_value=SimpleNamespace(status="administrator", can_delete_messages=True)
+        )
+        leave_msg = self._service_message("left_chat_member", chat_id=-100888)
+        module.handle_service_message(leave_msg)
+        module.safe_delete.assert_called_once()
         module.handle_new_members.assert_called_once_with(msg)
 
     def test_my_chat_member_promotion_invalidates_delete_cache(self):
@@ -143,6 +160,23 @@ class ServiceMessageAutoDeleteTests(unittest.TestCase):
         module.handle_my_chat_member(update)
 
         module.handle_service_message(msg)
+        module.safe_delete.assert_called_once()
+
+    def test_promotion_without_my_chat_member_works_immediately(self):
+        module = self._make_module(
+            group_allowed=False,
+            bot_member=SimpleNamespace(status="member"),
+        )
+        msg = self._service_message("new_chat_members", chat_id=-100888)
+        module.handle_service_message(msg)
+        module.safe_delete.assert_not_called()
+
+        # Promoted without my_chat_member arriving
+        module.bot.get_chat_member = Mock(
+            return_value=SimpleNamespace(status="administrator", can_delete_messages=True)
+        )
+        leave_msg = self._service_message("left_chat_member", chat_id=-100888)
+        module.handle_service_message(leave_msg)
         module.safe_delete.assert_called_once()
 
     def test_register_allows_service_handler_for_unregistered_groups(self):

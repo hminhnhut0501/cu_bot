@@ -341,7 +341,21 @@ class ModerationModule(BotModule):
                 self.setting_bool(chat_id, "delete_system_messages", True)
                 or self.is_bot_membership_service_message(message)
             )
-            if delete_service_message and self.bot_can_delete_messages(chat_id):
+            if not delete_service_message:
+                LOGGER.info(
+                    "Skip deleting service message: chat_id=%s message_id=%s content_type=%s (delete_system_messages=false)",
+                    chat_id,
+                    message.message_id,
+                    message.content_type,
+                )
+            elif not self.bot_can_delete_messages(chat_id):
+                LOGGER.info(
+                    "Skip deleting service message: chat_id=%s message_id=%s content_type=%s (bot lacks admin delete permission)",
+                    chat_id,
+                    message.message_id,
+                    message.content_type,
+                )
+            else:
                 deleted = self.safe_delete(message, f"service:{message.content_type}")
                 if not deleted:
                     retry_seconds = self.setting_int(chat_id, "violation_delete_retry_seconds", 2)
@@ -2392,13 +2406,16 @@ class ModerationModule(BotModule):
             member = self.bot.get_chat_member(chat_id, bot_id)
             can_delete = self._member_can_delete_messages(member)
             with self._cache_lock:
-                self._bot_delete_cache[cache_key] = (
-                    time() + self.ADMIN_CACHE_TTL_SECONDS,
-                    can_delete,
-                )
+                if can_delete:
+                    self._bot_delete_cache[cache_key] = (
+                        time() + self.ADMIN_CACHE_TTL_SECONDS,
+                        True,
+                    )
+                else:
+                    self._bot_delete_cache.pop(cache_key, None)
             return can_delete
         except Exception as exc:
-            LOGGER.debug("Cannot inspect bot delete permissions in %s: %s", chat_id, exc)
+            LOGGER.info("Cannot inspect bot delete permissions in %s: %s", chat_id, exc)
             return False
 
     def bot_allowed(self, chat_id, user):
