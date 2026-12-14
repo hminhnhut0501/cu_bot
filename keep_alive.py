@@ -64,6 +64,11 @@ def health_snapshot():
     return healthy, bots
 
 
+@app.route("/ping", methods=["GET", "HEAD"])
+def ping():
+    return "ok", 200
+
+
 @app.route("/")
 def home():
     healthy, _ = health_snapshot()
