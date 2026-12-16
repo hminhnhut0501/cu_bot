@@ -7,6 +7,8 @@ from zoneinfo import ZoneInfo
 
 TRUE_VALUES = {"1", "true", "yes", "on", "enabled", "y", "x"}
 ZERO_WIDTH_PATTERN = re.compile(r"[\u200B-\u200D\u2060\uFEFF\u00AD\u202A-\u202E]")
+# Exclude U+200D (ZWJ) from bypass detection because Unicode emoji sequences legitimately use it.
+BYPASS_ZERO_WIDTH_PATTERN = re.compile(r"[\u200B\u200C\u2060\uFEFF\u00AD\u202A-\u202E]")
 
 
 def normalize_text(text):
@@ -19,7 +21,7 @@ def normalize_text(text):
 def count_zero_width_chars(text):
     if not text:
         return 0
-    return len(ZERO_WIDTH_PATTERN.findall(str(text)))
+    return len(BYPASS_ZERO_WIDTH_PATTERN.findall(str(text)))
 
 
 def as_bool(value, default=False):

@@ -173,6 +173,7 @@ class ModerationModule(BotModule):
         self._username_cache = {}
         self._admin_cache = {}
         self._bot_delete_cache = {}
+        self._media_group_cache = {}
         self._cache_lock = threading.Lock()
         self._bot_user_id = None
         self._audit_queue = queue.Queue(maxsize=500)
@@ -184,6 +185,8 @@ class ModerationModule(BotModule):
             self._admin_cache = {}
         if not hasattr(self, "_bot_delete_cache"):
             self._bot_delete_cache = {}
+        if not hasattr(self, "_media_group_cache"):
+            self._media_group_cache = {}
         if not hasattr(self, "_member_cache"):
             self._member_cache = {}
         if not hasattr(self, "_username_cache"):
@@ -799,7 +802,7 @@ class ModerationModule(BotModule):
         user = getattr(message, "from_user", None)
         if not user or getattr(user, "is_bot", False):
             return False
-        probation_seconds = self.setting_int(message.chat.id, "new_member_probation_seconds", 600)
+        probation_seconds = self.setting_int(message.chat.id, "new_member_probation_seconds", 300)
         if probation_seconds <= 0:
             return False
         join_time = self.state.get_member_join_time(message.chat.id, user.id)
@@ -809,7 +812,8 @@ class ModerationModule(BotModule):
         if now - join_time > probation_seconds:
             return False
 
-        has_media = getattr(message, "content_type", "") in {
+        block_media = self.setting_bool(message.chat.id, "new_member_probation_block_media", False)
+        has_media = block_media and getattr(message, "content_type", "") in {
             "photo", "video", "document", "audio", "voice", "video_note", "sticker", "animation", "contact"
         }
         has_link = bool(self.URL_PATTERN.search(self.message_text(message)))
@@ -836,7 +840,7 @@ class ModerationModule(BotModule):
         text = self.message_text(message)
         if not text:
             return False
-        threshold = self.setting_int(message.chat.id, "zero_width_threshold", 3)
+        threshold = self.setting_int(message.chat.id, "zero_width_threshold", 5)
         count = count_zero_width_chars(text)
         if count >= threshold:
             reason = f"Chứa {count} ký tự tàng hình / Zero-Width Space để lách luật."
@@ -892,8 +896,8 @@ class ModerationModule(BotModule):
         if not fingerprint:
             return False
 
-        limit = self.setting_int(message.chat.id, "duplicate_message_max_count", 3)
-        window = self.setting_int(message.chat.id, "duplicate_message_window_seconds", 600)
+        limit = self.setting_int(message.chat.id, "duplicate_message_max_count", 4)
+        window = self.setting_int(message.chat.id, "duplicate_message_window_seconds", 120)
         if limit <= 0 or window <= 0:
             return False
 
@@ -902,7 +906,7 @@ class ModerationModule(BotModule):
             return False
 
         self.delete_violation_message(message, "duplicate_message", reason_label="Tin nhắn trùng lặp nhiều lần")
-        action = self.setting(message.chat.id, "duplicate_message_action", "warn")
+        action = self.setting(message.chat.id, "duplicate_message_action", "delete")
         reason = self.setting(
             message.chat.id,
             "duplicate_message_reason",
@@ -915,12 +919,29 @@ class ModerationModule(BotModule):
         content_type = getattr(message, "content_type", "")
         if content_type == "text":
             text = normalize_text(getattr(message, "text", "") or "")
-            return f"text:{text}" if text else ""
+            if len(text) < 15 or len(text.split()) < 3:
+                return ""
+            return f"text:{text}"
         if content_type == "sticker":
             sticker = getattr(message, "sticker", None)
             unique_id = getattr(sticker, "file_unique_id", None) or getattr(sticker, "file_id", None)
             return f"sticker:{unique_id}" if unique_id else ""
         return ""
+
+    def _seen_media_group(self, chat_id, user_id, media_group_id, window_seconds):
+        if not media_group_id:
+            return False
+        self._ensure_caches()
+        now = time()
+        key = (str(chat_id), str(user_id), str(media_group_id))
+        with self._cache_lock:
+            expired = [k for k, exp in self._media_group_cache.items() if exp <= now]
+            for k in expired:
+                self._media_group_cache.pop(k, None)
+            if key in self._media_group_cache:
+                return True
+            self._media_group_cache[key] = now + max(10, int(window_seconds))
+            return False
 
     def detect_content_spam(self, message):
         content_type = getattr(message, "content_type", "")
@@ -929,9 +950,13 @@ class ModerationModule(BotModule):
 
         limit = self.setting_int(message.chat.id, f"{content_type}_spam_max_messages", None)
         if limit is None:
-            limit = self.setting_int(message.chat.id, "media_spam_max_messages", 3)
+            limit = self.setting_int(message.chat.id, "media_spam_max_messages", 5)
         window = self.setting_int(message.chat.id, "media_spam_window_seconds", 10)
         if limit <= 0 or window <= 0:
+            return False
+
+        media_group_id = getattr(message, "media_group_id", None)
+        if self._seen_media_group(message.chat.id, message.from_user.id, media_group_id, window):
             return False
 
         count = self.state.add_user_content_message(message.chat.id, message.from_user.id, content_type, window)
@@ -939,7 +964,7 @@ class ModerationModule(BotModule):
             return False
 
         self.delete_violation_message(message, f"{content_type}_spam", reason_label=f"Gửi quá nhiều {content_type}")
-        action = self.setting(message.chat.id, "media_spam_action", "restrict")
+        action = self.setting(message.chat.id, "media_spam_action", "warn")
         reason = f"Gửi quá nhiều {content_type} trong thời gian ngắn."
         if action == "restrict":
             self.restrict_user_for_spam(message.chat.id, message.from_user.id, reason=reason, trigger=f"{content_type}_spam")
@@ -1010,17 +1035,6 @@ class ModerationModule(BotModule):
                     rule_action=action,
                 )
                 self.apply_action(message, action, reason, trigger="keyword")
-                if action == "delete":
-                    # Keyword rules often want "xóa tin" as the visible action,
-                    # but repeated violations should still escalate to a ban.
-                    self.warn_user(
-                        message.chat.id,
-                        message.from_user.id,
-                        reason,
-                        user=message.from_user,
-                        trigger="keyword",
-                        send_notice=False,
-                    )
                 return True
         return False
 
@@ -1591,7 +1605,7 @@ class ModerationModule(BotModule):
     def detect_emoji_spam(self, message):
         if not self.setting_bool(message.chat.id, "emoji_spam_enabled", True):
             return False
-        limit = self.setting_int(message.chat.id, "emoji_spam_max_count", 5)
+        limit = self.setting_int(message.chat.id, "emoji_spam_max_count", 12)
         if limit < 0:
             return False
         count = self.count_message_emojis(message)
@@ -1961,7 +1975,6 @@ class ModerationModule(BotModule):
         if not from_user:
             return
         if action in {"delete", "remove"}:
-            self.warn_user(message.chat.id, from_user.id, reason, user=from_user, trigger=trigger, send_notice=False)
             return
         if action == "ban":
             self.ban_user(message.chat.id, from_user.id, reason=reason, trigger=trigger)
